@@ -23,6 +23,7 @@ def parse_flickr_entities(
     sentences_dir: str,
     image_dir: str,
     num_samples: int | None = None,
+    group_multi_box: bool = False,
 ) -> list[dict[str, Any]]:
     """Parse Flickr30k Entities XML annotations and sentence phrase tags."""
     all_samples: list[dict[str, Any]] = []
@@ -55,15 +56,26 @@ def parse_flickr_entities(
                 entities = re.findall(r"\[/EN#(\d+)/[^ ]+ (.+?)\]", sentence)
                 for entity_id, phrase in entities:
                     if entity_id in id_to_bbox:
-                        for box in id_to_bbox[entity_id]:
+                        boxes = id_to_bbox[entity_id]
+                        if group_multi_box:
                             all_samples.append(
                                 {
                                     "image_id": img_name,
                                     "image_path": os.path.join(image_dir, img_name),
                                     "phrase": phrase.strip().lower(),
-                                    "bbox": box,
+                                    "boxes": boxes,
                                 }
                             )
+                        else:
+                            for box in boxes:
+                                all_samples.append(
+                                    {
+                                        "image_id": img_name,
+                                        "image_path": os.path.join(image_dir, img_name),
+                                        "phrase": phrase.strip().lower(),
+                                        "bbox": box,
+                                    }
+                                )
 
     random.shuffle(all_samples)
     if num_samples:
@@ -162,24 +174,26 @@ class FlickrGroundingDataset(Dataset):
         sample = self.samples[idx]
         image_path = sample["image_path"]
         phrase = sample["phrase"]
-        raw_bbox = [float(v) for v in sample["bbox"]]
+        raw_boxes = sample.get("boxes") or [sample["bbox"]]
 
         try:
             image = Image.open(image_path).convert("RGB")
         except (OSError, FileNotFoundError):
             return self.__getitem__((idx + 1) % len(self))
 
-        if self.augmenter is not None:
-            image, raw_bbox = self.augmenter(image, raw_bbox, phrase)
+        if self.augmenter is not None and len(raw_boxes) == 1:
+            image, aug_box = self.augmenter(
+                image, [float(v) for v in raw_boxes[0]], phrase
+            )
+            raw_boxes = [aug_box]
 
         original_w, original_h = image.size
-        bbox = torch.tensor(raw_bbox, dtype=torch.float32)
-
-        bbox[0] = (bbox[0] / original_w).clamp(0.0, 1.0)
-        bbox[2] = (bbox[2] / original_w).clamp(0.0, 1.0)
-        bbox[1] = (bbox[1] / original_h).clamp(0.0, 1.0)
-        bbox[3] = (bbox[3] / original_h).clamp(0.0, 1.0)
-        bbox = box_xyxy_to_cxcywh(bbox)
+        boxes_tensor = torch.tensor(raw_boxes, dtype=torch.float32)
+        boxes_tensor[:, 0] = (boxes_tensor[:, 0] / original_w).clamp(0.0, 1.0)
+        boxes_tensor[:, 2] = (boxes_tensor[:, 2] / original_w).clamp(0.0, 1.0)
+        boxes_tensor[:, 1] = (boxes_tensor[:, 1] / original_h).clamp(0.0, 1.0)
+        boxes_tensor[:, 3] = (boxes_tensor[:, 3] / original_h).clamp(0.0, 1.0)
+        boxes_cxcywh = box_xyxy_to_cxcywh(boxes_tensor)
 
         processed_image = self.transform(image)
         tokenized_text = self.tokenizer(
@@ -191,8 +205,8 @@ class FlickrGroundingDataset(Dataset):
         )
 
         target = {
-            "boxes": bbox.unsqueeze(0),
-            "labels": torch.tensor([1], dtype=torch.long),
+            "boxes": boxes_cxcywh,
+            "labels": torch.ones((len(raw_boxes),), dtype=torch.long),
         }
 
         return {
