@@ -14,7 +14,14 @@ from vl_gtr.data import (
     parse_flickr_entities,
     split_samples_by_image,
 )
-from vl_gtr.engine import evaluate, train_one_epoch
+from vl_gtr.engine import (
+    configure_stage_1,
+    configure_stage_2,
+    evaluate,
+    load_checkpoint,
+    save_checkpoint,
+    train_one_epoch,
+)
 from vl_gtr.losses import GroundingLoss, HungarianMatcher
 from vl_gtr.model import VL_GTR
 from vl_gtr.utils import set_seed
@@ -23,10 +30,13 @@ from vl_gtr.utils import set_seed
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train VL-GTR on Flickr30k Entities.")
     parser.add_argument("--dataset-root", type=str, default=None)
-    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--stage1-epochs", type=int, default=None)
+    parser.add_argument("--stage2-epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--output", type=str, default=None)
+    parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
 
@@ -36,14 +46,18 @@ def main() -> None:
     cfg = Config()
     if args.dataset_root is not None:
         cfg.dataset_root = args.dataset_root
-    if args.epochs is not None:
-        cfg.epochs = args.epochs
+    if args.stage1_epochs is not None:
+        cfg.stage1_epochs = args.stage1_epochs
+    if args.stage2_epochs is not None:
+        cfg.stage2_epochs = args.stage2_epochs
     if args.batch_size is not None:
         cfg.batch_size = args.batch_size
     if args.num_samples is not None:
         cfg.num_samples_to_use = args.num_samples
     if args.output is not None:
         cfg.model_save_path = args.output
+    if args.no_amp:
+        cfg.use_amp = False
     if args.device is not None:
         cfg.device = args.device
 
@@ -110,25 +124,65 @@ def main() -> None:
         cost_giou=cfg.giou_loss_coef,
     )
     loss_fn = GroundingLoss(matcher=matcher, eos_coef=cfg.eos_coef)
-    optimizer = optim.AdamW(
-        model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
-    )
-    lr_scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=5)
+    scaler = torch.amp.GradScaler("cuda", enabled=cfg.use_amp and cfg.device.startswith("cuda"))
 
+    start_stage = 1
+    start_epoch = 0
     best_acc = 0.0
-    for epoch in range(cfg.epochs):
-        print(f"\n--- Epoch {epoch + 1}/{cfg.epochs} ---")
-        avg_loss = train_one_epoch(model, train_loader, optimizer, loss_fn, cfg.device, cfg)
-        mean_iou, acc_at_05 = evaluate(model, val_loader, cfg.device)
-        lr_scheduler.step()
-        print(
-            f"Epoch {epoch + 1} | Train Loss: {avg_loss:.4f} | "
-            f"Val IoU: {mean_iou:.4f} | Acc@0.5: {acc_at_05:.4f}"
+    ckpt_data = None
+    if args.resume:
+        ckpt_data = load_checkpoint(args.resume, model, device=cfg.device)
+        start_stage = ckpt_data.get("stage", 1)
+        start_epoch = ckpt_data.get("epoch", 0) + 1
+        best_acc = ckpt_data.get("best_acc", 0.0)
+        print(f"Resumed from {args.resume} (stage={start_stage}, epoch={start_epoch})")
+
+    stages = [
+        (1, cfg.stage1_epochs, configure_stage_1),
+        (2, cfg.stage2_epochs, configure_stage_2),
+    ]
+    for stage_num, num_epochs, setup_fn in stages:
+        if stage_num < start_stage or num_epochs <= 0:
+            continue
+        print(f"\n=== Stage {stage_num} ===")
+        optimizer = setup_fn(model, cfg)
+        lr_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(num_epochs, 1)
         )
-        if acc_at_05 > best_acc:
-            best_acc = acc_at_05
-            torch.save(model.state_dict(), cfg.model_save_path)
-            print(f"Saved new best model to {cfg.model_save_path}")
+        epoch_begin = start_epoch if stage_num == start_stage else 0
+        if ckpt_data is not None and stage_num == start_stage:
+            if "optimizer" in ckpt_data:
+                optimizer.load_state_dict(ckpt_data["optimizer"])
+            if "scheduler" in ckpt_data:
+                lr_scheduler.load_state_dict(ckpt_data["scheduler"])
+            if ckpt_data.get("scaler") is not None:
+                scaler.load_state_dict(ckpt_data["scaler"])
+
+        for epoch in range(epoch_begin, num_epochs):
+            print(f"\n--- Stage {stage_num} | Epoch {epoch + 1}/{num_epochs} ---")
+            avg_loss = train_one_epoch(
+                model, train_loader, optimizer, loss_fn, cfg.device, cfg, scaler=scaler
+            )
+            mean_iou, acc_at_05 = evaluate(model, val_loader, cfg.device)
+            lr_scheduler.step()
+            print(
+                f"Epoch {epoch + 1} | Train Loss: {avg_loss:.4f} | "
+                f"Val IoU: {mean_iou:.4f} | Acc@0.5: {acc_at_05:.4f}"
+            )
+            save_checkpoint(
+                cfg.checkpoint_path,
+                model,
+                optimizer,
+                lr_scheduler,
+                scaler,
+                stage=stage_num,
+                epoch=epoch,
+                best_acc=best_acc,
+            )
+            if acc_at_05 > best_acc:
+                best_acc = acc_at_05
+                torch.save(model.state_dict(), cfg.model_save_path)
+                print(f"Saved new best model to {cfg.model_save_path}")
 
 
 if __name__ == "__main__":

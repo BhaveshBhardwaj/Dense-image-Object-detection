@@ -23,9 +23,13 @@ class Config:
     )
     batch_size: int = 32
     epochs: int = 5
+    stage1_epochs: int = 3
+    stage2_epochs: int = 5
     learning_rate: float = 1e-4
     lr_backbone: float = 1e-5
     weight_decay: float = 1e-4
+    grad_clip_norm: float = 0.1
+    use_amp: bool = True
     seed: int = 42
 
     # Vision backbone
@@ -50,6 +54,7 @@ class Config:
     train_split: float = 0.9
     num_workers: int = 2
     model_save_path: str = "vl_gtr_best_model.pth"
+    checkpoint_path: str = "vl_gtr_checkpoint.pth"
 
     @property
     def image_dir(self) -> str:
