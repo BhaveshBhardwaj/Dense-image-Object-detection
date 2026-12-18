@@ -10,9 +10,12 @@ from typing import Any
 from PIL import Image
 import torch
 from torch.utils.data import Dataset
+import torchvision.transforms as T
 from tqdm import tqdm
 
 from vl_gtr.utils import box_xyxy_to_cxcywh
+
+_DIRECTIONAL_WORDS = frozenset({"left", "right"})
 
 
 def parse_flickr_entities(
@@ -68,6 +71,73 @@ def parse_flickr_entities(
     return all_samples
 
 
+def split_samples_by_image(
+    samples: list[dict[str, Any]],
+    train_split: float = 0.9,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split samples by image_id so no image appears in both train and val."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for sample in samples:
+        grouped.setdefault(sample["image_id"], []).append(sample)
+
+    image_ids = sorted(grouped.keys())
+    rng = random.Random(seed)
+    rng.shuffle(image_ids)
+
+    split_idx = int(len(image_ids) * train_split)
+    train_ids = set(image_ids[:split_idx])
+
+    train_samples: list[dict[str, Any]] = []
+    val_samples: list[dict[str, Any]] = []
+    for img_id, img_samples in grouped.items():
+        if img_id in train_ids:
+            train_samples.extend(img_samples)
+        else:
+            val_samples.extend(img_samples)
+
+    rng.shuffle(train_samples)
+    return train_samples, val_samples
+
+
+class BboxAugmenter:
+    """Bounding-box-aware training augmentations for visual grounding."""
+
+    def __init__(self, flip_prob: float = 0.5, crop_prob: float = 0.5) -> None:
+        self.flip_prob = flip_prob
+        self.crop_prob = crop_prob
+        self.color_jitter = T.ColorJitter(
+            brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05
+        )
+
+    def __call__(
+        self, image: Image.Image, bbox_xyxy: list[float], phrase: str
+    ) -> tuple[Image.Image, list[float]]:
+        w, h = image.size
+        x0, y0, x1, y1 = bbox_xyxy
+
+        image = self.color_jitter(image)
+
+        words = set(re.findall(r"[a-z]+", phrase.lower()))
+        if not (words & _DIRECTIONAL_WORDS) and random.random() < self.flip_prob:
+            image = image.transpose(Image.FLIP_LEFT_RIGHT)
+            x0, x1 = w - x1, w - x0
+
+        if random.random() < self.crop_prob and x1 > x0 and y1 > y0:
+            crop_x0 = random.uniform(0, max(0.0, x0 * 0.8))
+            crop_y0 = random.uniform(0, max(0.0, y0 * 0.8))
+            crop_x1 = random.uniform(min(float(w), x1 + (w - x1) * 0.2), float(w))
+            crop_y1 = random.uniform(min(float(h), y1 + (h - y1) * 0.2), float(h))
+            if crop_x1 - crop_x0 >= 32 and crop_y1 - crop_y0 >= 32:
+                image = image.crop((crop_x0, crop_y0, crop_x1, crop_y1))
+                x0 = max(0.0, x0 - crop_x0)
+                y0 = max(0.0, y0 - crop_y0)
+                x1 = min(crop_x1 - crop_x0, x1 - crop_x0)
+                y1 = min(crop_y1 - crop_y0, y1 - crop_y0)
+
+        return image, [x0, y0, x1, y1]
+
+
 class FlickrGroundingDataset(Dataset):
     """PyTorch Dataset for phrase-to-bounding-box grounding."""
 
@@ -77,11 +147,13 @@ class FlickrGroundingDataset(Dataset):
         tokenizer: Any,
         transform: Any,
         max_text_len: int = 40,
+        is_train: bool = False,
     ) -> None:
         self.samples = samples
         self.tokenizer = tokenizer
         self.transform = transform
         self.max_text_len = max_text_len
+        self.augmenter = BboxAugmenter() if is_train else None
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -90,18 +162,23 @@ class FlickrGroundingDataset(Dataset):
         sample = self.samples[idx]
         image_path = sample["image_path"]
         phrase = sample["phrase"]
-        bbox = torch.tensor(sample["bbox"], dtype=torch.float32)
+        raw_bbox = [float(v) for v in sample["bbox"]]
 
         try:
             image = Image.open(image_path).convert("RGB")
-            original_w, original_h = image.size
         except (OSError, FileNotFoundError):
             return self.__getitem__((idx + 1) % len(self))
 
-        bbox[0] /= original_w
-        bbox[2] /= original_w
-        bbox[1] /= original_h
-        bbox[3] /= original_h
+        if self.augmenter is not None:
+            image, raw_bbox = self.augmenter(image, raw_bbox, phrase)
+
+        original_w, original_h = image.size
+        bbox = torch.tensor(raw_bbox, dtype=torch.float32)
+
+        bbox[0] = (bbox[0] / original_w).clamp(0.0, 1.0)
+        bbox[2] = (bbox[2] / original_w).clamp(0.0, 1.0)
+        bbox[1] = (bbox[1] / original_h).clamp(0.0, 1.0)
+        bbox[3] = (bbox[3] / original_h).clamp(0.0, 1.0)
         bbox = box_xyxy_to_cxcywh(bbox)
 
         processed_image = self.transform(image)

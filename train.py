@@ -12,6 +12,7 @@ from vl_gtr.data import (
     FlickrGroundingDataset,
     custom_collate_fn,
     parse_flickr_entities,
+    split_samples_by_image,
 )
 from vl_gtr.engine import evaluate, train_one_epoch
 from vl_gtr.losses import GroundingLoss, HungarianMatcher
@@ -52,9 +53,9 @@ def main() -> None:
     all_samples = parse_flickr_entities(
         cfg.annotations_dir, cfg.sentences_dir, cfg.image_dir, cfg.num_samples_to_use
     )
-    split_idx = int(len(all_samples) * cfg.train_split)
-    train_samples = all_samples[:split_idx]
-    val_samples = all_samples[split_idx:]
+    train_samples, val_samples = split_samples_by_image(
+        all_samples, train_split=cfg.train_split, seed=cfg.seed
+    )
 
     tokenizer = RobertaTokenizer.from_pretrained(cfg.text_model_name)
     image_transform = T.Compose(
@@ -66,10 +67,18 @@ def main() -> None:
     )
 
     train_dataset = FlickrGroundingDataset(
-        train_samples, tokenizer, image_transform, max_text_len=cfg.max_text_len
+        train_samples,
+        tokenizer,
+        image_transform,
+        max_text_len=cfg.max_text_len,
+        is_train=True,
     )
     val_dataset = FlickrGroundingDataset(
-        val_samples, tokenizer, image_transform, max_text_len=cfg.max_text_len
+        val_samples,
+        tokenizer,
+        image_transform,
+        max_text_len=cfg.max_text_len,
+        is_train=False,
     )
 
     train_loader = DataLoader(
