@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.pth
+*.pt
+*.onnx
+*.pkl
+.venv/
+venv/
+.env
+runs/
+outputs/
