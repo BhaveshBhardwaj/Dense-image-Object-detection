@@ -101,6 +101,7 @@ def main() -> None:
         text_model_name=cfg.text_model_name,
         hidden_dim=cfg.hidden_dim,
         num_queries=cfg.num_queries,
+        max_text_len=cfg.max_text_len,
     ).to(cfg.device)
 
     matcher = HungarianMatcher(
