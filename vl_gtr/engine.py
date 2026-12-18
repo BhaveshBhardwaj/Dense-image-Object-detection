@@ -9,6 +9,7 @@ from torchvision.ops import box_iou
 from tqdm import tqdm
 
 from vl_gtr.config import Config
+from vl_gtr.metrics import compute_grounding_metrics
 from vl_gtr.utils import box_cxcywh_to_xyxy
 
 
@@ -137,12 +138,11 @@ def train_one_epoch(
 
 
 @torch.no_grad()
-def evaluate(model: nn.Module, loader: DataLoader, device: str) -> tuple[float, float]:
-    """Evaluate model on validation loader and return (mean_iou, acc@0.5)."""
+def evaluate(model: nn.Module, loader: DataLoader, device: str) -> dict[str, float]:
+    """Evaluate model on validation loader and return detailed grounding metrics."""
     model.eval()
-    total_iou = 0.0
-    correct_at_0_5 = 0
-    total_samples = 0
+    all_ious: list[torch.Tensor] = []
+    all_gt_boxes: list[torch.Tensor] = []
 
     for batch in tqdm(loader, desc="Evaluating", unit="batch"):
         images = batch["image"].to(device)
@@ -160,11 +160,13 @@ def evaluate(model: nn.Module, loader: DataLoader, device: str) -> tuple[float, 
         gt_boxes = torch.stack([t["boxes"][0] for t in targets])
 
         iou = box_iou(box_cxcywh_to_xyxy(pred_boxes), box_cxcywh_to_xyxy(gt_boxes))
-        batch_iou = torch.diag(iou)
-        total_iou += batch_iou.sum().item()
-        correct_at_0_5 += (batch_iou > 0.5).sum().item()
-        total_samples += len(images)
+        all_ious.append(torch.diag(iou).cpu())
+        all_gt_boxes.append(gt_boxes.cpu())
 
-    mean_iou = total_iou / total_samples if total_samples > 0 else 0.0
-    accuracy_at_0_5 = correct_at_0_5 / total_samples if total_samples > 0 else 0.0
-    return mean_iou, accuracy_at_0_5
+    if not all_ious:
+        return compute_grounding_metrics(torch.empty(0), torch.empty((0, 4)))
+
+    return compute_grounding_metrics(
+        torch.cat(all_ious, dim=0),
+        torch.cat(all_gt_boxes, dim=0),
+    )

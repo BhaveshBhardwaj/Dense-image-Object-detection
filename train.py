@@ -23,6 +23,7 @@ from vl_gtr.engine import (
     train_one_epoch,
 )
 from vl_gtr.losses import GroundingLoss, HungarianMatcher
+from vl_gtr.metrics import export_metrics
 from vl_gtr.model import VL_GTR
 from vl_gtr.utils import set_seed
 
@@ -129,6 +130,7 @@ def main() -> None:
     start_stage = 1
     start_epoch = 0
     best_acc = 0.0
+    history: list[dict] = []
     ckpt_data = None
     if args.resume:
         ckpt_data = load_checkpoint(args.resume, model, device=cfg.device)
@@ -163,12 +165,22 @@ def main() -> None:
             avg_loss = train_one_epoch(
                 model, train_loader, optimizer, loss_fn, cfg.device, cfg, scaler=scaler
             )
-            mean_iou, acc_at_05 = evaluate(model, val_loader, cfg.device)
+            metrics = evaluate(model, val_loader, cfg.device)
             lr_scheduler.step()
+
+            acc_at_05 = metrics["acc@0.5"]
             print(
                 f"Epoch {epoch + 1} | Train Loss: {avg_loss:.4f} | "
-                f"Val IoU: {mean_iou:.4f} | Acc@0.5: {acc_at_05:.4f}"
+                f"Val IoU: {metrics['mean_iou']:.4f} | "
+                f"Acc@0.25: {metrics['acc@0.25']:.4f} | "
+                f"Acc@0.5: {acc_at_05:.4f} | "
+                f"Acc@0.75: {metrics['acc@0.75']:.4f} | "
+                f"Small Acc@0.5: {metrics['acc@0.5_small']:.4f}"
             )
+
+            history.append({"stage": stage_num, "epoch": epoch + 1, "train_loss": avg_loss, **metrics})
+            export_metrics(history)
+
             save_checkpoint(
                 cfg.checkpoint_path,
                 model,
