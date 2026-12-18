@@ -54,31 +54,63 @@ A key to the model's success was a two-stage training strategy to ensure stabili
 Clone the repository and install the required dependencies:
 
 ```bash
-git clone [https://github.com/your-username/vl-gtr.git](https://github.com/your-username/vl-gtr.git)
-cd vl-gtr
+git clone https://github.com/BhaveshBhardwaj/Dense-image-Object-detection.git
+cd Dense-image-Object-detection
 pip install -r requirements.txt
-````
+```
 
-*(Note: You will need to create a `requirements.txt` file with libraries such as `torch`, `timm`, `transformers`, `scipy`, `numpy`, `matplotlib`, `Pillow`)*
+### 2. Project Structure
 
-### 2\. Data Preparation
+```text
+├── vl_gtr/
+│   ├── config.py       # Hyperparameters and dataset paths (VL_GTR_DATASET_ROOT)
+│   ├── data.py         # Flickr30k parser, image-level split, bbox augmentations
+│   ├── model.py        # VL-GTR with 2D sine positional encodings, encoder, MLP box head
+│   ├── losses.py       # Hungarian matcher and set-prediction losses
+│   ├── engine.py       # Two-stage training, AMP mixed precision, checkpoints
+│   ├── metrics.py      # Mean IoU, Acc@0.25/0.5/0.75, dense small-object breakdown
+│   └── inference.py    # Multi-object post-processing, NMS, and visualization
+├── train.py            # CLI training & resumable checkpoint entrypoint
+├── infer.py            # Standalone CLI image + phrase localization
+├── export_onnx.py      # ONNX exporter with optional ORT verification
+├── app.py              # Interactive Gradio web demo
+└── requirements.txt
+```
 
-Download the Flickr30k dataset and annotations. Update the paths in the configuration section of the notebook (`aims-project-1-model-2-8088a6.ipynb`) to point to your data directories.
+### 3. Training
 
-### 3\. Training
+Download the Flickr30k Entities dataset and run two-stage training (Stage 1: frozen backbones; Stage 2: differential LR fine-tuning with AMP):
 
-The entire training process is detailed in the Jupyter Notebook `aims-project-1-model-2-8088a6.ipynb`. You can run the cells sequentially to parse the data, build the model, and execute the training loop. The best performing model will be saved as `vl_gtr_best_model.pth`.
+```bash
+python train.py --dataset-root ./data --stage1-epochs 3 --stage2-epochs 5 --batch-size 32
+```
 
-### 4\. Inference and Visualization
+To resume from an interrupted checkpoint:
 
-To visualize predictions on new images, you can use the `visualize_prediction` function from the notebook. Load the saved model weights and provide the model with a sample from the dataset (or a custom-preprocessed sample).
+```bash
+python train.py --dataset-root ./data --resume vl_gtr_checkpoint.pth
+```
 
-```python
-# Load the best model
-model.load_state_dict(torch.load('vl_gtr_best_model.pth'))
+Metrics (`mean_iou`, `acc@0.25`, `acc@0.5`, `acc@0.75`, and size-bucketed `acc@0.5_small/medium/large`) are exported to `outputs/metrics.json`, `outputs/metrics.csv`, and `outputs/training_curves.png`.
 
-# Run visualization
-visualize_prediction(model, val_dataset, device='cuda', num_samples=5)
+### 4. Inference, ONNX Export & Web Demo
+
+Run multi-phrase, multi-object grounding from the CLI:
+
+```bash
+python infer.py --image path/to/image.jpg --phrases "the man in the red shirt" "a dog" --weights vl_gtr_best_model.pth --output result.jpg
+```
+
+Export to ONNX:
+
+```bash
+python export_onnx.py --weights vl_gtr_best_model.pth --output vl_gtr.onnx --verify
+```
+
+Launch the interactive Gradio UI:
+
+```bash
+python app.py --weights vl_gtr_best_model.pth
 ```
 
 -----
